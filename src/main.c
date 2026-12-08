@@ -1,6 +1,7 @@
 #include "../include/main.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <lauxlib.h>
 #include <lua.h>
 #include <math.h>
@@ -8,23 +9,64 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if LUA_VERSION_NUM < 503
 #include "../lib/compat-5.3/compat-5.3.h"
+#endif
 #include "../lib/fenster/fenster.h"
 
-// Macros that ensure the same integer argument behavior in Lua 5.1/5.2
-// and 5.3/5.4. In Lua 5.1/5.2 luaL_checkinteger/luaL_optinteger normally floor
-// decimal numbers, while in Lua 5.3/5.4 they throw an error. These macros make
-// sure to always throw an error if the number has a decimal part.
-#if defined(LUA_VERSION_NUM) && LUA_VERSION_NUM <= 502
+/* Some Lua builds round fractional arguments during conversion. Fenster's
+ * pixel coordinates, dimensions, colors and sleep interval require integers. */
+static lua_Integer check_integer(lua_State *L, int arg) {
+  lua_Integer n = luaL_checkinteger(L, arg);
+  luaL_argcheck(L, (lua_Number)n == lua_tonumber(L, arg), arg,
+                "number has no integer representation");
+  return n;
+}
 
-#define luaL_checkinteger(L, narg)                                         \
-  (luaL_argcheck(L, lua_tointeger(L, narg) == lua_tonumber(L, narg), narg, \
-                 "number has no integer representation"),                  \
-   luaL_checkinteger(L, narg))
-
-#define luaL_optinteger(L, narg, def) luaL_opt(L, luaL_checkinteger, narg, def)
-
+#if FENSTER_HOST_HOOKS
+#include "../include/fenster_host.h"
 #endif
+
+/* The backend retains the title pointer for the lifetime of the native window. */
+typedef struct native_window {
+  struct fenster f;
+  struct native_window *next;
+  char title[];
+} native_window;
+
+static void destroy_window(native_window *w) {
+  fenster_close(&w->f);
+  free(w->f.buf);
+  free(w);
+}
+
+#if FENSTER_HOST_HOOKS
+static native_window *closed_windows;
+
+void fenster_drain_closed_windows(void) {
+  while (closed_windows) {
+    native_window *w = closed_windows;
+    closed_windows = w->next;
+    destroy_window(w);
+  }
+}
+
+static void check_ui_thread(lua_State *L) {
+  if (!fenster_host_is_ui_thread())
+    luaL_error(L, "open and loop must run on the UI thread");
+  fenster_drain_closed_windows();
+}
+#endif
+
+static void wait_ms(int64_t ms) {
+#if FENSTER_HOST_HOOKS
+  fenster_host_before_wait();
+#endif
+  fenster_sleep(ms);
+#if FENSTER_HOST_HOOKS
+  fenster_host_after_wait();
+#endif
+}
 
 /** Default window title */
 static const char *DEFAULT_TITLE = "fenster";
@@ -113,7 +155,7 @@ static void _dumpstack(lua_State *L) {
  * @return The dimension value
  */
 static lua_Integer check_dimension(lua_State *L, int index) {
-  const lua_Integer dimension = luaL_checkinteger(L, index);
+  const lua_Integer dimension = check_integer(L, index);
   luaL_argcheck(L, dimension > 0 && dimension <= MAX_DIMENSION, index,
                 "width/height must be in range 1-15360");
   return dimension;
@@ -127,26 +169,42 @@ static lua_Integer check_dimension(lua_State *L, int index) {
  * @return Number of return values on the Lua stack
  */
 static int lfenster_open(lua_State *L) {
+#if FENSTER_HOST_HOOKS
+  check_ui_thread(L);
+#endif
   const lua_Integer width = check_dimension(L, 1);
   const lua_Integer height = check_dimension(L, 2);
   const char *title = luaL_optstring(L, 3, DEFAULT_TITLE);
-  const lua_Integer scale = luaL_optinteger(L, 4, DEFAULT_SCALE);
-  luaL_argcheck(L, (scale & (scale - 1)) == 0, 4, "scale must be a power of 2");
+  const lua_Integer scale = luaL_opt(L, check_integer, 4, DEFAULT_SCALE);
+  luaL_argcheck(L, scale > 0 && (scale & (scale - 1)) == 0, 4, "scale must be a power of 2");
   const lua_Number target_fps = luaL_optnumber(L, 5, DEFAULT_TARGET_FPS);
   luaL_argcheck(L, target_fps >= 0.0, 5, "target fps must be non-negative");
 
   // calculate the scaled width, scaled height and amount of pixels
+  luaL_argcheck(L, scale <= INT_MAX / width && scale <= INT_MAX / height, 4,
+                "scaled window dimensions are too large");
   const size_t scaled_width = width * scale;
   const size_t scaled_height = height * scale;
+  luaL_argcheck(L, scaled_width <= SIZE_MAX / sizeof(uint32_t) / scaled_height, 4,
+                "window buffer is too large");
   const size_t scaled_pixels = scaled_width * scaled_height;
+
+  window *p_window = lua_newuserdata(L, sizeof(window));
+  memset(p_window, 0, sizeof(*p_window));
+  p_window->keys_ref = LUA_NOREF;
+  luaL_setmetatable(L, WINDOW_METATABLE);
+  lua_createtable(L, KEYS_LENGTH, 0);
+  for (int i = 0; i < KEYS_LENGTH; i++) {
+    lua_pushboolean(L, 0);
+    lua_rawseti(L, -2, i);
+  }
+  p_window->keys_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
   // allocate memory for the window buffer
   uint32_t *buffer = calloc(scaled_pixels, sizeof(uint32_t));
   if (buffer == NULL) {
     const int error = errno;
-    return luaL_error(
-        L, "failed to allocate memory of size %d for window buffer (%d)",
-        scaled_pixels * sizeof(uint32_t), error);
+    return luaL_error(L, "failed to allocate window buffer (%d)", error);
   }
 
   // use a temporary fenster struct to copy into the "real" one later
@@ -159,51 +217,32 @@ static int lfenster_open(lua_State *L) {
   };
 
   // allocate memory for the "real" fenster struct
-  struct fenster *p_fenster = malloc(sizeof(struct fenster));
-  if (p_fenster == NULL) {
+  native_window *native = malloc(sizeof(*native) + strlen(title) + 1);
+  if (native == NULL) {
     const int error = errno;
     free(buffer);
     buffer = NULL;
-    return luaL_error(L, "failed to allocate memory of size %d for window (%d)",
-                      sizeof(struct fenster), error);
+    return luaL_error(L, "failed to allocate window (%d)", error);
   }
 
   // copy temporary fenster struct into the "real" one
   // (we have to do it this way because width and height are const)
+  struct fenster *p_fenster = &native->f;
   memcpy(p_fenster, &temp_fenster, sizeof(struct fenster));
+  memcpy(native->title, title, strlen(title) + 1);
+  p_fenster->title = native->title;
 
   // open window and check success
   const int result = fenster_open(p_fenster);
   if (result != 0) {
     free(buffer);
     buffer = NULL;
-    free(p_fenster);
+    free(native);
     p_fenster = NULL;
     return luaL_error(L, "failed to open window (%d)", result);
   }
 
-  // initialize the keys table and put it in the registry
-  lua_createtable(L, KEYS_LENGTH, 0);
-  for (int i = 0; i < KEYS_LENGTH; i++) {
-    lua_pushboolean(L, 0);
-    lua_rawseti(L, -2, i);
-  }
-  lua_pushvalue(L, -1);  // copy the keys table since luaL_ref pops it
-  const int keys_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  if (keys_ref == LUA_REFNIL || keys_ref == LUA_NOREF) {
-    fenster_close(p_fenster);
-    free(buffer);
-    buffer = NULL;
-    free(p_fenster);
-    p_fenster = NULL;
-    return luaL_error(L, "failed to create keys table (%d)", keys_ref);
-  }
-  lua_rawseti(L, LUA_REGISTRYINDEX, keys_ref);
-
-  // create the window userdata and initialize it
-  window *p_window = lua_newuserdata(L, sizeof(window));
   p_window->p_fenster = p_fenster;
-  p_window->keys_ref = keys_ref;
   p_window->target_frame_time =
       target_fps ? llroundl(MS_PER_SEC / target_fps) : 0;
   p_window->start_frame_time = 0;
@@ -219,7 +258,6 @@ static int lfenster_open(lua_State *L) {
   p_window->height = height;
   p_window->scale = scale;
   p_window->target_fps = target_fps;
-  luaL_setmetatable(L, WINDOW_METATABLE);
   return 1;
 }
 
@@ -229,9 +267,9 @@ static int lfenster_open(lua_State *L) {
  * @return Number of return values on the Lua stack
  */
 static int lfenster_sleep(lua_State *L) {
-  const lua_Integer milliseconds = luaL_checkinteger(L, 1);
+  const lua_Integer milliseconds = check_integer(L, 1);
 
-  fenster_sleep(milliseconds);
+  wait_ms(milliseconds);
 
   return 0;
 }
@@ -254,7 +292,7 @@ static int lfenster_time(lua_State *L) {
  * @return The color value
  */
 static lua_Integer check_color(lua_State *L, int index) {
-  const lua_Integer color = luaL_checkinteger(L, index);
+  const lua_Integer color = check_integer(L, index);
   luaL_argcheck(L, color >= 0 && color <= MAX_COLOR, index,
                 "color must be in range 0x000000-0xffffff");
   return color;
@@ -268,7 +306,7 @@ static lua_Integer check_color(lua_State *L, int index) {
  * @return The color component value
  */
 static lua_Integer check_color_component(lua_State *L, int index) {
-  const lua_Integer color_component = luaL_checkinteger(L, index);
+  const lua_Integer color_component = check_integer(L, index);
   luaL_argcheck(L,
                 color_component >= 0 && color_component <= MAX_COLOR_COMPONENT,
                 index, "color component must be in range 0-255");
@@ -335,10 +373,14 @@ static int window_close(lua_State *L) {
   window *p_window = check_open_window(L);
 
   // close and free window
-  fenster_close(p_window->p_fenster);
-  free(p_window->p_fenster->buf);
-  p_window->p_fenster->buf = NULL;
-  free(p_window->p_fenster);
+  native_window *native = (native_window *)p_window->p_fenster;
+#if FENSTER_HOST_HOOKS
+  if (!fenster_host_is_ui_thread()) {
+    native->next = closed_windows;
+    closed_windows = native;
+  } else
+#endif
+    destroy_window(native);
   p_window->p_fenster = NULL;
   luaL_unref(L, LUA_REGISTRYINDEX, p_window->keys_ref);  // free keys table
   p_window->keys_ref = LUA_NOREF;
@@ -349,29 +391,34 @@ static int window_close(lua_State *L) {
 /**
  * Main loop for the window. Handles FPS limiting and updates delta time, keys,
  * mouse coordinates, modifier keys and the whole screen. Returns true if the
- * window is still open and false if it's closed (only on Windows right now).
+ * window is still open and false when it receives a close request.
  * @param L Lua state
  * @return Number of return values on the Lua stack
  */
 static int window_loop(lua_State *L) {
+#if FENSTER_HOST_HOOKS
+  check_ui_thread(L);
+#endif
   window *p_window = check_open_window(L);
 
   // handle fps limiting
   int64_t now = fenster_time();
-  if (p_window->start_frame_time == 0) {
-    // initialize start frame time (this is the first frame)
-    p_window->start_frame_time = now;
-  } else {
-    const int64_t last_frame_time = now - p_window->start_frame_time;
-    if (p_window->target_frame_time > last_frame_time) {
-      // sleep for the remaining frame time to reach target frame time
-      fenster_sleep(p_window->target_frame_time - last_frame_time);
-    }
-    now = fenster_time();  // update timestamp after sleeping
-    p_window->delta =
-        (lua_Number)(now - p_window->start_frame_time) / MS_PER_SEC;
-    p_window->start_frame_time = now;
+  int64_t remaining = p_window->start_frame_time ?
+      p_window->target_frame_time - (now - p_window->start_frame_time) : 0;
+#if FENSTER_HOST_HOOKS
+  // Give the dispatcher time even when the caller selects uncapped rendering.
+  wait_ms(remaining > 0 ? remaining : 0);
+  if (is_window_closed(p_window)) {
+    lua_pushboolean(L, 0);
+    return 1;
   }
+#else
+  if (remaining > 0) wait_ms(remaining);
+#endif
+  now = fenster_time();
+  if (p_window->start_frame_time)
+    p_window->delta = (lua_Number)(now - p_window->start_frame_time) / MS_PER_SEC;
+  p_window->start_frame_time = now;
 
   if (fenster_loop(p_window->p_fenster) == 0) {
     // update the keys table in the registry
@@ -406,7 +453,7 @@ static int window_loop(lua_State *L) {
  * @return The x coordinate
  */
 static lua_Integer check_x(lua_State *L, window *p_window) {
-  const lua_Integer x = luaL_checkinteger(L, 2);
+  const lua_Integer x = check_integer(L, 2);
   luaL_argcheck(L, x >= 0 && x < p_window->width, 2,
                 "x coordinate must be in range 0-[width-1]");
   return x;
@@ -420,7 +467,7 @@ static lua_Integer check_x(lua_State *L, window *p_window) {
  * @return The y coordinate
  */
 static lua_Integer check_y(lua_State *L, window *p_window) {
-  const lua_Integer y = luaL_checkinteger(L, 3);
+  const lua_Integer y = check_integer(L, 3);
   luaL_argcheck(L, y >= 0 && y < p_window->height, 3,
                 "y coordinate must be in range 0-[height-1]");
   return y;
@@ -479,7 +526,7 @@ static int window_get(lua_State *L) {
 static int window_clear(lua_State *L) {
   window *p_window = check_open_window(L);
   // we cant use check_color here since it's optional...
-  const lua_Integer color = luaL_optinteger(L, 2, 0x000000);
+  const lua_Integer color = luaL_opt(L, check_integer, 2, 0x000000);
   luaL_argcheck(L, color >= 0 && color <= MAX_COLOR, 2,
                 "color must be in range 0x000000-0xffffff");
 
@@ -557,8 +604,10 @@ static int window_gc(lua_State *L) {
   // ignore if the window is already closed
   if (!is_window_closed(p_window)) {
     window_close(L);
+  } else if (p_window->keys_ref != LUA_NOREF) {
+    luaL_unref(L, LUA_REGISTRYINDEX, p_window->keys_ref);
+    p_window->keys_ref = LUA_NOREF;
   }
-
   return 0;
 }
 

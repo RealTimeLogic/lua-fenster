@@ -1,5 +1,7 @@
 # lua-fenster
 
+This Real Time Logic fork keeps the upstream Lua module name, `fenster`. Desktop xlua can embed it to draw a native window while serving HTTP requests. The [xlua demo](demos/xlua-http.lua) shows the two working together. The standalone Lua module uses the same API. [Upstream project](https://github.com/jonasgeiler/lua-fenster)
+
 > The most minimal cross-platform GUI library - now in Lua!
 
 [![LuaRocks](https://img.shields.io/luarocks/v/jonasgeiler/fenster?style=for-the-badge&color=%232c3e67)](https://luarocks.org/modules/jonasgeiler/fenster)
@@ -344,14 +346,6 @@ the whole screen.
 
 A boolean value indicating whether the window is still open. It returns true if
 the window is still open and false if it's closed.
-
-> [!WARNING]
-> Currently it looks like only Windows returns false when the window is closed.
-> On Linux and macOS `fenster` just throws an error when closing the window...
->
-> I am currently contemplating forking fenster in
-> [#24](https://github.com/jonasgeiler/lua-fenster/issues/24)
-> to fix this problem.
 
 **Example:**
 

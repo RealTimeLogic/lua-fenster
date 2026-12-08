@@ -3,7 +3,7 @@
 
 #include <lua.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !FENSTER_HOST_HOOKS
 #define FENSTER_EXPORT __declspec(dllexport)
 #else
 #define FENSTER_EXPORT extern

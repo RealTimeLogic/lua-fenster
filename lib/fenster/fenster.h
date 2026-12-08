@@ -11,6 +11,7 @@
 #define _DEFAULT_SOURCE 1
 #include <X11/XKBlib.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <time.h>
 #endif
@@ -30,6 +31,7 @@ struct fenster {
   int mouse;
 #if defined(__APPLE__)
   id wnd;
+  int close_requested;
 #elif defined(_WIN32)
   HWND hwnd;
 #else
@@ -37,6 +39,7 @@ struct fenster {
   Window w;
   GC gc;
   XImage *img;
+  Atom wm_delete;
 #endif
 };
 
@@ -48,7 +51,7 @@ FENSTER_API int fenster_loop(struct fenster *f);
 FENSTER_API void fenster_close(struct fenster *f);
 FENSTER_API void fenster_sleep(int64_t ms);
 FENSTER_API int64_t fenster_time(void);
-#define fenster_pixel(f, x, y) ((f)->buf[((y) * (f)->width) + (x)])
+#define fenster_pixel(f, x, y) ((f)->buf[((size_t)(y) * (f)->width) + (x)])
 
 #ifndef FENSTER_HEADER
 #if defined(__APPLE__)
@@ -75,7 +78,7 @@ static void fenster_draw_rect(id v, SEL s, CGRect r) {
           "graphicsPort");
   CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
   CGDataProviderRef provider = CGDataProviderCreateWithData(
-      NULL, f->buf, f->width * f->height * 4, NULL);
+      NULL, f->buf, (size_t)f->width * f->height * 4, NULL);
   CGImageRef img =
       CGImageCreate(f->width, f->height, 8, 32, f->width * 4, space,
                     kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
@@ -87,9 +90,11 @@ static void fenster_draw_rect(id v, SEL s, CGRect r) {
 }
 
 static BOOL fenster_should_close(id v, SEL s, id w) {
-  (void)v, (void)s, (void)w;
-  msg1(void, NSApp, "terminate:", id, NSApp);
-  return YES;
+  (void)v, (void)s;
+  struct fenster *f = (struct fenster *)objc_getAssociatedObject(
+      msg(id, w, "contentView"), "fenster");
+  if (f) f->close_requested = 1;
+  return NO; /* Let the owner close and release the native window. */
 }
 
 FENSTER_API int fenster_open(struct fenster *f) {
@@ -99,20 +104,28 @@ FENSTER_API int fenster_open(struct fenster *f) {
                 "initWithContentRect:styleMask:backing:defer:", CGRect,
                 CGRectMake(0, 0, f->width, f->height), NSUInteger, 3,
                 NSUInteger, 2, BOOL, NO);
-  Class windelegate =
-      objc_allocateClassPair((Class)cls("NSObject"), "FensterDelegate", 0);
-  class_addMethod(windelegate, sel_getUid("windowShouldClose:"),
-                  (IMP)fenster_should_close, "c@:@");
-  objc_registerClassPair(windelegate);
+  if (!f->wnd) return -1;
+  Class windelegate = (Class)cls("FensterDelegate");
+  if (!windelegate) {
+    windelegate = objc_allocateClassPair((Class)cls("NSObject"), "FensterDelegate", 0);
+    class_addMethod(windelegate, sel_getUid("windowShouldClose:"),
+                    (IMP)fenster_should_close, "c@:@");
+    objc_registerClassPair(windelegate);
+  }
+  msg1(void, f->wnd, "setReleasedWhenClosed:", BOOL, NO);
   msg1(void, f->wnd, "setDelegate:", id,
        msg(id, msg(id, (id)windelegate, "alloc"), "init"));
-  Class c = objc_allocateClassPair((Class)cls("NSView"), "FensterView", 0);
-  class_addMethod(c, sel_getUid("drawRect:"), (IMP)fenster_draw_rect, "i@:@@");
-  objc_registerClassPair(c);
+  Class c = (Class)cls("FensterView");
+  if (!c) {
+    c = objc_allocateClassPair((Class)cls("NSView"), "FensterView", 0);
+    class_addMethod(c, sel_getUid("drawRect:"), (IMP)fenster_draw_rect, "v@:{CGRect}");
+    objc_registerClassPair(c);
+  }
 
   id v = msg(id, msg(id, (id)c, "alloc"), "init");
   msg1(void, f->wnd, "setContentView:", id, v);
   objc_setAssociatedObject(v, "fenster", (id)f, OBJC_ASSOCIATION_ASSIGN);
+  msg(void, v, "release");
 
   id title = msg1(id, cls("NSString"), "stringWithUTF8String:", const char *,
                   f->title);
@@ -124,13 +137,18 @@ FENSTER_API int fenster_open(struct fenster *f) {
 }
 
 FENSTER_API void fenster_close(struct fenster *f) {
+  id delegate = msg(id, f->wnd, "delegate");
+  msg1(void, f->wnd, "setDelegate:", id, nil);
+  msg(void, delegate, "release");
   msg(void, f->wnd, "close");
+  msg(void, f->wnd, "release");
 }
 
 // clang-format off
 static const uint8_t FENSTER_KEYCODES[128] = {65,83,68,70,72,71,90,88,67,86,0,66,81,87,69,82,89,84,49,50,51,52,54,53,61,57,55,45,56,48,93,79,85,91,73,80,10,76,74,39,75,59,92,44,47,78,77,46,9,32,96,8,0,27,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,26,2,3,127,0,5,0,4,0,20,19,18,17,0};
 // clang-format on
 FENSTER_API int fenster_loop(struct fenster *f) {
+  if (f->close_requested) return -1;
   msg1(void, msg(id, f->wnd, "contentView"), "setNeedsDisplay:", BOOL, YES);
   id ev = msg4(id, NSApp,
                "nextEventMatchingMask:untilDate:inMode:dequeue:", NSUInteger,
@@ -174,6 +192,7 @@ typedef struct BINFO {
 static LRESULT CALLBACK fenster_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
                                         LPARAM lParam) {
   struct fenster *f = (struct fenster *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+  if (!f) return DefWindowProc(hwnd, msg, wParam, lParam);
   switch (msg) {
     case WM_PAINT: {
       PAINTSTRUCT ps;
@@ -209,10 +228,12 @@ static LRESULT CALLBACK fenster_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
                ((GetKeyState(VK_SHIFT) & 0x8000) >> 14) |
                ((GetKeyState(VK_MENU) & 0x8000) >> 13) |
                (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) >> 12);
-      f->keys[FENSTER_KEYCODES[HIWORD(lParam) & 0x1ff]] = !((lParam >> 31) & 1);
+      unsigned scan = HIWORD(lParam) & 0x1ff;
+      if (scan < sizeof(FENSTER_KEYCODES))
+        f->keys[FENSTER_KEYCODES[scan]] = (msg == WM_KEYDOWN);
     } break;
     case WM_DESTROY:
-      PostQuitMessage(0);
+      f->hwnd = NULL;
       break;
     default:
       return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -227,9 +248,9 @@ FENSTER_API int fenster_open(struct fenster *f) {
   wc.style = CS_VREDRAW | CS_HREDRAW;
   wc.lpfnWndProc = fenster_wndproc;
   wc.hInstance = hInstance;
-  wc.lpszClassName = f->title;
+  wc.lpszClassName = "LuaFensterWindow";
   RegisterClassEx(&wc);
-  f->hwnd = CreateWindowEx(WS_EX_CLIENTEDGE, f->title, f->title,
+  f->hwnd = CreateWindowEx(WS_EX_CLIENTEDGE, wc.lpszClassName, f->title,
                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            f->width, f->height, NULL, NULL, hInstance, NULL);
 
@@ -240,7 +261,9 @@ FENSTER_API int fenster_open(struct fenster *f) {
   return 0;
 }
 
-FENSTER_API void fenster_close(struct fenster *f) { (void)f; }
+FENSTER_API void fenster_close(struct fenster *f) {
+  if (f->hwnd) DestroyWindow(f->hwnd);
+}
 
 FENSTER_API int fenster_loop(struct fenster *f) {
   MSG msg;
@@ -249,6 +272,7 @@ FENSTER_API int fenster_loop(struct fenster *f) {
     TranslateMessage(&msg);
     DispatchMessage(&msg);
   }
+  if (!f->hwnd) return -1;
   InvalidateRect(f->hwnd, NULL, TRUE);
   return 0;
 }
@@ -258,6 +282,7 @@ static int FENSTER_KEYCODES[124] = {XK_BackSpace,8,XK_Delete,127,XK_Down,18,XK_E
 // clang-format on
 FENSTER_API int fenster_open(struct fenster *f) {
   f->dpy = XOpenDisplay(NULL);
+  if (!f->dpy) return -1;
   int screen = DefaultScreen(f->dpy);
   f->w = XCreateSimpleWindow(f->dpy, RootWindow(f->dpy, screen), 0, 0, f->width,
                              f->height, 0, BlackPixel(f->dpy, screen),
@@ -267,13 +292,25 @@ FENSTER_API int fenster_open(struct fenster *f) {
                ExposureMask | KeyPressMask | KeyReleaseMask | ButtonPressMask |
                    ButtonReleaseMask | PointerMotionMask);
   XStoreName(f->dpy, f->w, f->title);
+  f->wm_delete = XInternAtom(f->dpy, "WM_DELETE_WINDOW", False);
+  XSetWMProtocols(f->dpy, f->w, &f->wm_delete, 1);
   XMapWindow(f->dpy, f->w);
-  XSync(f->dpy, f->w);
+  XSync(f->dpy, False);
   f->img = XCreateImage(f->dpy, DefaultVisual(f->dpy, 0), 24, ZPixmap, 0,
                         (char *)f->buf, f->width, f->height, 32, 0);
+  if (!f->img) {
+    XFreeGC(f->dpy, f->gc);
+    XCloseDisplay(f->dpy);
+    return -1;
+  }
   return 0;
 }
-FENSTER_API void fenster_close(struct fenster *f) { XCloseDisplay(f->dpy); }
+FENSTER_API void fenster_close(struct fenster *f) {
+  f->img->data = NULL; /* The caller owns the pixel buffer. */
+  XDestroyImage(f->img);
+  XFreeGC(f->dpy, f->gc);
+  XCloseDisplay(f->dpy);
+}
 FENSTER_API int fenster_loop(struct fenster *f) {
   XEvent ev;
   XPutImage(f->dpy, f->w, f->gc, f->img, 0, 0, 0, 0, f->width, f->height);
@@ -281,6 +318,9 @@ FENSTER_API int fenster_loop(struct fenster *f) {
   while (XPending(f->dpy)) {
     XNextEvent(f->dpy, &ev);
     switch (ev.type) {
+      case ClientMessage:
+        if ((Atom)ev.xclient.data.l[0] == f->wm_delete) return -1;
+        break;
       case ButtonPress:
       case ButtonRelease:
         f->mouse = (ev.type == ButtonPress);
